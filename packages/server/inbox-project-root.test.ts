@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createInboxProjectRoots,
+  folderHoldsOtherWork,
+  guessableProjects,
+  hasInboxProjectMarker,
   INBOX_PROJECT_CONTAINER_SCAN_MAX,
+  INBOX_PROJECT_MARKER_FILE,
   INBOX_PROJECT_NAMED_PATH_TTL_MS,
   inboxGitRunner,
   inboxProjectFolderOf,
@@ -21,6 +25,7 @@ import {
   isHomeOrRootShape,
   inboxProjectRootGitEnv,
   nearestProjectHolding,
+  resolveCheckoutsFolder,
   resolveInboxProjectRoot,
   type InboxGitRunner,
 } from "./inbox-project-root";
@@ -655,5 +660,376 @@ describe("createInboxProjectRoots", () => {
     await expect(roots.resolveNamed(later)).rejects.toThrow("no such folder");
     now = 1_000 + INBOX_PROJECT_NAMED_PATH_TTL_MS;
     expect((await roots.resolveNamed(later)).root).toBe(later);
+  });
+});
+
+describe(".plannotator-project marker", () => {
+  test("nested marked subfolder becomes project root with optional display name; unmarked sibling uses git root", async () => {
+    const root = tempRoot();
+    const { main: vault } = repoWithWorktree(root, "obsidian-vault");
+    const finance = join(vault, "knowledge-base", "finance");
+    const deep = join(finance, "2026", "q4");
+    const emptyMarked = join(vault, "knowledge-base", "journal");
+    const unmarked = join(vault, "knowledge-base", "health");
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(emptyMarked, { recursive: true });
+    mkdirSync(unmarked, { recursive: true });
+    writeFileSync(join(finance, INBOX_PROJECT_MARKER_FILE), "Personal Finance\n");
+    writeFileSync(join(emptyMarked, INBOX_PROJECT_MARKER_FILE), "   \n");
+
+    expect(hasInboxProjectMarker(finance)).toBe(true);
+    expect(hasInboxProjectMarker(unmarked)).toBe(false);
+
+    expect(await resolveInboxProjectRoot(finance)).toEqual({
+      root: finance,
+      name: "finance",
+      displayName: "Personal Finance",
+      folder: finance,
+      worktree: null,
+      settled: true,
+    });
+    expect(await resolveInboxProjectRoot(deep)).toEqual({
+      root: finance,
+      name: "finance",
+      displayName: "Personal Finance",
+      folder: deep,
+      worktree: null,
+      settled: true,
+    });
+    // Empty marker uses folder name with no displayName override.
+    expect(await resolveInboxProjectRoot(emptyMarked)).toEqual({
+      root: emptyMarked,
+      name: "journal",
+      folder: emptyMarked,
+      worktree: null,
+      settled: true,
+    });
+    // Unmarked sibling keeps existing git root behavior.
+    expect(await resolveInboxProjectRoot(unmarked)).toEqual({
+      root: vault,
+      name: "obsidian-vault",
+      folder: unmarked,
+      worktree: null,
+      settled: true,
+    });
+  });
+
+  test("nested markers pick the closest (first reached walking up) marker", async () => {
+    const root = tempRoot();
+    const { main: repo } = repoWithWorktree(root, "mono");
+    const outer = join(repo, "areas");
+    const middle = join(outer, "notes");
+    const inner = join(outer, "finance");
+    const leaf = join(inner, "taxes");
+    mkdirSync(middle, { recursive: true });
+    mkdirSync(leaf, { recursive: true });
+    writeFileSync(join(outer, INBOX_PROJECT_MARKER_FILE), "Areas\n");
+    writeFileSync(join(inner, INBOX_PROJECT_MARKER_FILE), "finance\n");
+
+    expect(await resolveInboxProjectRoot(leaf)).toMatchObject({ root: inner, displayName: "finance", folder: leaf });
+    expect(await resolveInboxProjectRoot(middle)).toMatchObject({ root: outer, displayName: "Areas", folder: middle });
+  });
+
+  test("marker at git root sets display name and still folds linked worktrees into main", async () => {
+    const { main, worktree } = repoWithWorktree(tempRoot(), "vault");
+    writeFileSync(join(main, INBOX_PROJECT_MARKER_FILE), "My Vault\n");
+    writeFileSync(join(worktree, INBOX_PROJECT_MARKER_FILE), "My Vault\n");
+
+    expect(await resolveInboxProjectRoot(join(main, "src"))).toEqual({
+      root: main,
+      name: "vault",
+      displayName: "My Vault",
+      folder: join(main, "src"),
+      worktree: null,
+      settled: true,
+    });
+    expect(await resolveInboxProjectRoot(join(worktree, "src"))).toEqual({
+      root: main,
+      name: "vault",
+      displayName: "My Vault",
+      folder: join(worktree, "src"),
+      worktree,
+      linked: true,
+      settled: true,
+    });
+  });
+
+  test("marker above a git root is never crossed by a nested repository", async () => {
+    const root = tempRoot();
+    const parent = join(root, "workspace");
+    mkdirSync(parent, { recursive: true });
+    writeFileSync(join(parent, INBOX_PROJECT_MARKER_FILE), "Workspace\n");
+    const { main: childRepo } = repoWithWorktree(parent, "child-repo");
+
+    expect(await resolveInboxProjectRoot(join(childRepo, "src"))).toEqual({
+      root: childRepo,
+      name: "child-repo",
+      folder: join(childRepo, "src"),
+      worktree: null,
+      settled: true,
+    });
+  });
+
+  test("symlinks into a marked subfolder, and symlinks inside it, land on the marked folder rather than the repo root", async () => {
+    const root = tempRoot();
+    const { main: vault } = repoWithWorktree(root, "obsidian-vault");
+    const finance = join(vault, "knowledge-base", "finance");
+    const financeSub = join(finance, "2026");
+    const otherMarked = join(vault, "knowledge-base", "taxes");
+    const shared = join(vault, "shared", "docs");
+    const outsidePlain = join(root, "outside-plain");
+    mkdirSync(financeSub, { recursive: true });
+    mkdirSync(otherMarked, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(outsidePlain, { recursive: true });
+    writeFileSync(join(finance, INBOX_PROJECT_MARKER_FILE), "finance\n");
+    writeFileSync(join(otherMarked, INBOX_PROJECT_MARKER_FILE), "taxes\n");
+
+    // 1. Symlink from outside the repo pointing directly to the marked subfolder and to a child inside it.
+    const extLink = join(root, "finance-link");
+    const extDeepLink = join(root, "finance-2026-link");
+    symlinkSync(finance, extLink);
+    symlinkSync(financeSub, extDeepLink);
+    expect(await resolveInboxProjectRoot(extLink)).toMatchObject({ root: finance, displayName: "finance", folder: finance });
+    expect(await resolveInboxProjectRoot(extDeepLink)).toMatchObject({ root: finance, displayName: "finance", folder: financeSub });
+
+    // 2. Symlink INSIDE the marked subfolder pointing to an unmarked folder in the same repo (direct and nested).
+    const siblingLink = join(finance, "shared-link");
+    symlinkSync(join(vault, "shared"), siblingLink);
+    expect(await resolveInboxProjectRoot(siblingLink)).toMatchObject({ root: finance, displayName: "finance", folder: join(vault, "shared") });
+    expect(await resolveInboxProjectRoot(join(siblingLink, "docs"))).toMatchObject({ root: finance, displayName: "finance", folder: shared });
+
+    // 3. Symlink INSIDE the marked subfolder pointing to a plain folder outside the repo.
+    const outsideLink = join(finance, "outside-link");
+    symlinkSync(outsidePlain, outsideLink);
+    expect(await resolveInboxProjectRoot(outsideLink)).toMatchObject({ root: finance, displayName: "finance", folder: outsidePlain });
+
+    // 4. Symlink INSIDE the marked subfolder pointing to ANOTHER marked subfolder resolves to the target's marker.
+    const otherLink = join(finance, "taxes-link");
+    symlinkSync(otherMarked, otherLink);
+    expect(await resolveInboxProjectRoot(otherLink)).toMatchObject({ root: otherMarked, displayName: "taxes", folder: otherMarked });
+
+    // 5. Cache isolation: resolving unmarked `shared` directly vs via `finance/shared-link` must not poison each other.
+    const roots = createInboxProjectRoots();
+    expect((await roots.resolve(shared)).root).toBe(vault);
+    expect((await roots.resolve(join(siblingLink, "docs"))).root).toBe(finance);
+    expect((await roots.resolve(shared)).root).toBe(vault);
+  });
+
+  test("a directory or symlink named .plannotator-project is ignored", async () => {
+    const root = tempRoot();
+    const { main: repo } = repoWithWorktree(root, "repo");
+    const subDir = join(repo, "sub-dir");
+    mkdirSync(join(subDir, INBOX_PROJECT_MARKER_FILE), { recursive: true });
+    expect(hasInboxProjectMarker(subDir)).toBe(false);
+    expect(await resolveInboxProjectRoot(subDir)).toMatchObject({ root: repo, name: "repo" });
+
+    // A symlinked marker must never be followed (prevents reading arbitrary local files).
+    const secret = join(root, "secret.txt");
+    writeFileSync(secret, "top-secret-token\n");
+    const subLink = join(repo, "sub-link");
+    mkdirSync(subLink, { recursive: true });
+    symlinkSync(secret, join(subLink, INBOX_PROJECT_MARKER_FILE));
+    expect(hasInboxProjectMarker(subLink)).toBe(false);
+    const resolved = await resolveInboxProjectRoot(subLink);
+    expect(resolved).toMatchObject({ root: repo, name: "repo" });
+    expect(resolved.displayName).toBeUndefined();
+  });
+
+  test("marker content parsing handles BOM, CRLF/CR/Unicode newlines, and degrades gracefully on invalid or oversized content", async () => {
+    const root = tempRoot();
+    const { main: repo } = repoWithWorktree(root, "repo");
+
+    const bom = join(repo, "bom");
+    mkdirSync(bom);
+    writeFileSync(join(bom, INBOX_PROJECT_MARKER_FILE), "\uFEFF\r\n  Alpha Finance  \rsecond line\u2028third line\n");
+    expect(await resolveInboxProjectRoot(bom)).toEqual({
+      root: bom,
+      name: "bom",
+      displayName: "Alpha Finance",
+      folder: bom,
+      worktree: null,
+      settled: true,
+    });
+
+    // Control characters, bidi controls, > 64 chars, and > 4096 bytes still mark the folder but omit displayName.
+    for (const [dirName, content] of [
+      ["ctrl", "bad\u0007name\n"],
+      ["bidi", "bad\u202Ename\n"],
+      ["long", `${"a".repeat(65)}\n`],
+      ["huge", `${"x".repeat(5000)}\n`],
+    ] as const) {
+      const folder = join(repo, dirName);
+      mkdirSync(folder);
+      writeFileSync(join(folder, INBOX_PROJECT_MARKER_FILE), content);
+      const resolved = await resolveInboxProjectRoot(folder);
+      expect(resolved).toEqual({
+        root: folder,
+        name: dirName,
+        folder,
+        worktree: null,
+        settled: true,
+      });
+    }
+  });
+
+  test("walk boundaries: home marker is ignored, dotfiles home supports subfolder markers, .git/hooks never matches repo marker, no-git stops at .git", async () => {
+    const root = tempRoot();
+    const home = join(root, "me");
+    mkdirSync(home, { recursive: true });
+    git(root, "init", "-q", home);
+    git(home, "commit", "-q", "--allow-empty", "-m", "dotfiles");
+    // A stray marker directly in home must never swallow plain folders under home.
+    writeFileSync(join(home, INBOX_PROJECT_MARKER_FILE), "Home\n");
+    const plainUnderHome = join(home, "notes", "2026");
+    mkdirSync(plainUnderHome, { recursive: true });
+    expect(await resolveInboxProjectRoot(plainUnderHome, { home })).toEqual({
+      root: plainUnderHome,
+      name: "2026",
+      folder: plainUnderHome,
+      worktree: null,
+      settled: true,
+    });
+    // A marked subfolder under a dotfiles home resolves to itself.
+    const markedUnderHome = join(home, "areas", "finance");
+    const markedChild = join(markedUnderHome, "2026");
+    mkdirSync(markedChild, { recursive: true });
+    writeFileSync(join(markedUnderHome, INBOX_PROJECT_MARKER_FILE), "Finance\n");
+    expect(await resolveInboxProjectRoot(markedChild, { home })).toEqual({
+      root: markedUnderHome,
+      name: "finance",
+      displayName: "Finance",
+      folder: markedChild,
+      worktree: null,
+      settled: true,
+    });
+
+    // A path inside `.git/hooks` of a marked repo stays its own folder rather than climbing out of `.git`.
+    const { main: repo } = repoWithWorktree(root, "marked-repo");
+    writeFileSync(join(repo, INBOX_PROJECT_MARKER_FILE), "Marked Repo\n");
+    const hooks = join(repo, ".git", "hooks");
+    mkdirSync(hooks, { recursive: true });
+    expect(await resolveInboxProjectRoot(hooks, { home })).toEqual({
+      root: hooks,
+      name: "hooks",
+      folder: hooks,
+      worktree: null,
+      settled: true,
+    });
+
+    // Without git installed, walking up outside a work tree stops at `.git` and never crosses a parent marker.
+    const parent = join(root, "outer");
+    mkdirSync(parent);
+    writeFileSync(join(parent, INBOX_PROJECT_MARKER_FILE), "Outer\n");
+    const innerRepo = join(parent, "inner");
+    mkdirSync(join(innerRepo, "src"), { recursive: true });
+    git(parent, "init", "-q", innerRepo);
+    const noGit: InboxGitRunner = async () => ({ exitCode: 127, stdout: "" });
+    expect(await resolveInboxProjectRoot(join(innerRepo, "src"), { git: noGit, home })).toEqual({
+      root: join(innerRepo, "src"),
+      name: "src",
+      folder: join(innerRepo, "src"),
+      worktree: null,
+      settled: true,
+    });
+  });
+
+  test("marker in a linked worktree subfolder folds into main with worktree=toplevel, and untracked markers on main are honored from worktrees", async () => {
+    const root = tempRoot();
+    const { main: repo } = repoWithWorktree(root, "vault");
+    const mainFinance = join(repo, "knowledge-base", "finance");
+    mkdirSync(mainFinance, { recursive: true });
+    writeFileSync(join(mainFinance, INBOX_PROJECT_MARKER_FILE), "finance\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "mark finance");
+    const wt = join(root, "vault-wt2");
+    git(repo, "worktree", "add", "-q", wt, "-b", "wt-finance");
+    const wtFinance = join(wt, "knowledge-base", "finance");
+
+    expect(await resolveInboxProjectRoot(wtFinance)).toEqual({
+      root: mainFinance,
+      name: "finance",
+      displayName: "finance",
+      folder: wtFinance,
+      worktree: wt,
+      linked: true,
+      settled: true,
+    });
+
+    // Untracked marker only on `main` (both subfolder and root) is still honored from a linked worktree.
+    const mainTaxes = join(repo, "knowledge-base", "taxes");
+    const wtTaxesNew = join(wt, "knowledge-base", "taxes", "drafts");
+    mkdirSync(mainTaxes, { recursive: true });
+    mkdirSync(wtTaxesNew, { recursive: true });
+    writeFileSync(join(mainTaxes, INBOX_PROJECT_MARKER_FILE), "Taxes\n");
+    expect(await resolveInboxProjectRoot(wtTaxesNew)).toEqual({
+      root: mainTaxes,
+      name: "taxes",
+      displayName: "Taxes",
+      folder: wtTaxesNew,
+      worktree: wt,
+      linked: true,
+      settled: true,
+    });
+
+    writeFileSync(join(repo, INBOX_PROJECT_MARKER_FILE), "Vault Root\n");
+    expect(await resolveInboxProjectRoot(join(wt, "src"))).toEqual({
+      root: repo,
+      name: "vault",
+      displayName: "Vault Root",
+      folder: join(wt, "src"),
+      worktree: wt,
+      linked: true,
+      settled: true,
+    });
+  });
+
+  test("marker in a plain non-git folder resolves to the marked folder, forwards displayName in checkouts container, and protects sibling detection and guessableProjects", async () => {
+    const root = tempRoot();
+    const plain = join(root, "plain-finance");
+    const nested = join(plain, "2026");
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(plain, INBOX_PROJECT_MARKER_FILE), "Plain Finance\n");
+    expect(await resolveInboxProjectRoot(nested, { home: root })).toEqual({
+      root: plain,
+      name: "plain-finance",
+      displayName: "Plain Finance",
+      folder: nested,
+      worktree: null,
+      settled: true,
+    });
+    expect(await resolveCheckoutsFolder(plain, { home: root })).toEqual({ root: null, settled: true });
+
+    // `repositoryHeldBy` / `heldRepositoryOf` forward `displayName` from the held main checkout's marker.
+    const { folder: container, main: heldMain } = appnotesLayout(root);
+    writeFileSync(join(heldMain, INBOX_PROJECT_MARKER_FILE), "AppNotes Custom\n");
+    expect(await resolveInboxProjectRoot(container, { home: root })).toEqual({
+      root: heldMain,
+      name: "appnotes",
+      displayName: "AppNotes Custom",
+      folder: container,
+      worktree: container,
+      settled: true,
+    });
+
+    // `folderHoldsOtherWork` recognizes sibling `.plannotator-project` non-git folders.
+    const areas = join(root, "areas");
+    const areaA = join(areas, "a");
+    const areaB = join(areas, "b");
+    mkdirSync(areaA, { recursive: true });
+    mkdirSync(areaB, { recursive: true });
+    writeFileSync(join(areaA, INBOX_PROJECT_MARKER_FILE), "A\n");
+    expect(folderHoldsOtherWork(areas, areaA)).toBe(false);
+    writeFileSync(join(areaB, INBOX_PROJECT_MARKER_FILE), "B\n");
+    expect(folderHoldsOtherWork(areas, areaA)).toBe(true);
+
+    // `guessableProjects` + `nearestProjectHolding` prefer a marked subfolder over its parent git repo on git timeout.
+    const { main: vault } = repoWithWorktree(root, "vault-guess");
+    const markedSub = join(vault, "knowledge-base", "finance");
+    const markedDeep = join(markedSub, "2026");
+    mkdirSync(markedDeep, { recursive: true });
+    writeFileSync(join(markedSub, INBOX_PROJECT_MARKER_FILE), "finance\n");
+    const candidates = guessableProjects([{ root: vault }, { root: markedSub }], root);
+    expect(nearestProjectHolding(candidates, markedDeep)).toEqual({ root: markedSub });
   });
 });

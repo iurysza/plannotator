@@ -4833,7 +4833,7 @@ export class InboxStore {
   }
 
   /** The project for `root` (an absolute realpath), created on first use. */
-  ensureProject(input: { name: string; root: string; hidden?: true }): InboxProject {
+  ensureProject(input: { name: string; root: string; display_name?: string; hidden?: true }): InboxProject {
     const existing = this.projectsByRoot.get(input.root);
     if (existing) return this.labeled(existing);
     const at = this.stamp();
@@ -4845,12 +4845,14 @@ export class InboxStore {
     const inUse = (candidate: string) => taken.has(candidate) || this.log.keyTaken(candidate);
     for (let length = 12; inUse(key) && length <= 64; length += 13) key = inboxProjectKey(input.name, input.root, length);
     if (inUse(key)) key = `${inboxProjectKey(input.name, input.root)}-${inboxId("prj").slice(-6).toLowerCase()}`;
+    const checkedDisplay = input.display_name !== undefined ? checkInboxProjectName(input.display_name) : null;
     const project: InboxProject = {
       id: inboxId("prj"),
       key,
       name: input.name,
       root: input.root,
       created_at: at,
+      ...(checkedDisplay?.ok ? { display_name: checkedDisplay.name } : {}),
       ...(input.hidden ? { hidden: true as const } : {}),
     };
     const line: InboxLine = { v: INBOX_RECORD_VERSION, seq: this.seq + 1, at, kind: "project", id: project.id, record: project };

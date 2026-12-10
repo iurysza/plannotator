@@ -798,7 +798,7 @@ async function senderProject(context: InboxMcpContext, projectPath: string | und
   if (!resolved || !resolved.settled || resolved.root === project.root) return null;
   const known = context.store.projectByRoot(resolved.root);
   if (known && context.store.sameProject(known.id, project.id)) return null;
-  return { name: known?.name ?? (basename(resolved.root) || resolved.root), root: resolved.root };
+  return { name: known?.name ?? resolved.displayName ?? (basename(resolved.root) || resolved.root), root: resolved.root };
 }
 
 /**

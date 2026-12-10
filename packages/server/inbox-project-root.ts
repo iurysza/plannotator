@@ -8,16 +8,26 @@
  *  1. The path must be an absolute path to an existing folder; it is taken
  *     by its realpath (`folder`). A filesystem root names the home folder:
  *     `/` is never a project (`inboxProjectFolderOf`).
- *  2. Not in a git work tree (no git, not a repository, inside a `.git`
+ *  2. Project marker (`.plannotator-project`): walking up from `folder`
+ *     before (or at) the git work tree's toplevel (or, outside a git work
+ *     tree, before the home folder, `/` or any `.git` root), the first
+ *     folder containing a `.plannotator-project` regular file becomes the
+ *     project root. Its first non-empty trimmed line (when valid per
+ *     `checkInboxProjectName`) becomes `displayName`; an empty marker uses
+ *     the folder name. When a symlink inside a marked subfolder points to an
+ *     unmarked folder, the logical path's ancestors are checked as a
+ *     fallback so symlinked paths land on the marked folder rather than the
+ *     repository root.
+ *  3. Not in a git work tree (no git, not a repository, inside a `.git`
  *     folder, a repository git cannot open), or in one whose toplevel is the
  *     home folder (a dotfiles home) or `/`: the folder is the project, as
  *     under a plain home (`isHomeOrRootFolder`).
- *  3. In a git work tree: the work tree's toplevel is the project, except
+ *  4. In a git work tree: the work tree's toplevel is the project, except
  *     when that work tree is a LINKED worktree (`git worktree add`, which is
  *     how Claude Code isolates an agent in `.claude/worktrees/agent-…`).
  *     Then the project is the repository's main worktree, so every worktree
  *     of one repository files into one project instead of one each.
- *  4. Not in a git work tree, but a folder that holds one repository's
+ *  5. Not in a git work tree, but a folder that holds one repository's
  *     checkouts (Workspaces' `<repo>/worktrees/<branch>`, whose `<repo>` is
  *     a plain folder of notes beside the checkouts): that repository's
  *     project, so a session started in `<repo>` files where its checkouts
@@ -73,13 +83,19 @@
  * is an answer: every folder is its own project, as before.
  */
 
-import { existsSync, readdirSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { labelPath } from "@plannotator/core/inbox-project-labels";
+import { checkInboxProjectName } from "@plannotator/core/inbox-types";
 import { extractDirName, extractRepoName } from "@plannotator/core/project";
 import { InboxError } from "@plannotator/shared/inbox/schema";
+
+/** Marker file that designates a folder as an Inbox project root; optional content sets its display name. */
+export const INBOX_PROJECT_MARKER_FILE = ".plannotator-project";
+/** Marker files larger than this are not read for a display name (the folder still counts as marked). */
+const INBOX_PROJECT_MARKER_MAX_BYTES = 4096;
 
 /** One git run for a project root never takes longer than this. */
 export const INBOX_PROJECT_ROOT_GIT_TIMEOUT_MS = 3_000;
@@ -104,6 +120,8 @@ export interface InboxProjectRoot {
   root: string;
   /** The name a new project at `root` is created with (the folder key's slug). */
   name: string;
+  /** Display name read from a `.plannotator-project` marker when non-empty and valid. Absent otherwise. */
+  displayName?: string;
   /** The folder the path named, as a realpath: where the agent works. */
   folder: string;
   /**
@@ -250,7 +268,7 @@ export function folderHoldsOtherWork(folder: string, inner: string): boolean {
     }
     if (!isFolder) continue;
     if (entry.name === "worktrees" || entry.name === ".worktrees") return true;
-    if (existsSync(join(child, ".git")) || existsSync(join(child, "worktrees")) || existsSync(join(child, ".worktrees"))) return true;
+    if (existsSync(join(child, ".git")) || existsSync(join(child, "worktrees")) || existsSync(join(child, ".worktrees")) || hasInboxProjectMarker(child)) return true;
   }
   return false;
 }
@@ -273,14 +291,27 @@ export function isInsideFolder(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
+/** Whether `folder` directly contains a `.plannotator-project` regular file (sync, no symlinks, no git). */
+export function hasInboxProjectMarker(folder: string): boolean {
+  try {
+    return lstatSync(join(folder, INBOX_PROJECT_MARKER_FILE)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The projects a guess (git past its time limit) may file into: repository projects (a `.git` on disk, read
- * without git), never one at the exact home folder or `/`, which a dotfiles home or an older Inbox may have
+ * without git) and marked project folders (`.plannotator-project`), never one at the exact home folder or `/`, which a dotfiles home or an older Inbox may have
  * made: it would take every folder under it for good. Only the exact home and `/` (`shape: false`): a
  * repository at `/home/<user>` (a devcontainer, a CI runner) stays one. Rule 4's disk fallback answers
  * settled, so it never comes here, and `inCheckouts` keeps that one out of home and `/`.
  */
-export function guessableProjects<T extends { root: string }>(projects: readonly T[], home: string | null, hasGit: (root: string) => boolean = (root) => existsSync(join(root, ".git"))): T[] {
+export function guessableProjects<T extends { root: string }>(
+  projects: readonly T[],
+  home: string | null,
+  hasGit: (root: string) => boolean = (root) => existsSync(join(root, ".git")) || hasInboxProjectMarker(root),
+): T[] {
   return projects.filter((project) => hasGit(project.root) && !isHomeOrRootFolder(project.root, home, { shape: false }));
 }
 
@@ -331,12 +362,116 @@ function realFolder(path: string): string | null {
 /** A resolution, and whether every git it needed answered (only those are cached). */
 type Resolved = {
   root: string;
+  displayName?: string;
   worktree: string | null;
   linked?: true;
   settled: boolean;
   /** Rule 4's answer read from disk because the checkout's git did not answer in time: fine to file into, never to fold by. */
   fromDisk?: true;
 };
+
+type ProjectMarker = {
+  /** The marked folder (a realpath). */
+  root: string;
+  /** Display name from the marker's content when non-empty and valid, else null (use folder name). */
+  displayName: string | null;
+};
+
+/**
+ * Read `.plannotator-project` in `folder` (a realpath). Returns null when no
+ * regular marker file exists there (symlinks and directories named
+ * `.plannotator-project` are ignored so a cloned repository cannot point a
+ * marker at an arbitrary local file). An empty or whitespace-only file marks
+ * the folder with no custom display name (`displayName: null`).
+ */
+async function readProjectMarker(folder: string): Promise<ProjectMarker | null> {
+  const markerPath = join(folder, INBOX_PROJECT_MARKER_FILE);
+  let info: Awaited<ReturnType<typeof lstat>>;
+  try {
+    info = await lstat(markerPath);
+  } catch {
+    return null;
+  }
+  if (!info.isFile()) return null;
+  let displayName: string | null = null;
+  if (info.size > 0 && info.size <= INBOX_PROJECT_MARKER_MAX_BYTES) {
+    try {
+      const raw = (await readFile(markerPath, "utf8")).replace(/^\uFEFF/, "");
+      const firstLine = raw
+        .split(/\r\n|\r|\n|\u2028|\u2029/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      if (firstLine) {
+        const checked = checkInboxProjectName(firstLine);
+        if (checked.ok) displayName = checked.name;
+      }
+    } catch {
+      // Unreadable marker still marks the folder; fall back to folder name.
+    }
+  }
+  return { root: folder, displayName };
+}
+
+/**
+ * Walk up from `folder` (a realpath) up to `toplevel` (inclusive), returning
+ * the first folder containing `.plannotator-project`, or null.
+ */
+async function findProjectMarkerInRepo(folder: string, toplevel: string): Promise<ProjectMarker | null> {
+  if (!isInsideFolder(folder, toplevel)) return null;
+  let at = folder;
+  for (;;) {
+    const marker = await readProjectMarker(at);
+    if (marker !== null) return marker;
+    if (at === toplevel) return null;
+    const parent = dirname(at);
+    if (parent === at) return null;
+    at = parent;
+  }
+}
+
+/**
+ * Walk up the logical (symlink-preserving) ancestors of `logicalPath` within
+ * `toplevel`, returning the first marked folder inside `toplevel`. Handles
+ * symlinks placed inside a marked subfolder that point to an unmarked folder
+ * in the same repository.
+ */
+async function findLogicalProjectMarkerInRepo(logicalPath: string, toplevel: string, home: string | null): Promise<ProjectMarker | null> {
+  let at = dirname(logicalPath);
+  if (at === logicalPath) return null;
+  for (;;) {
+    const realAt = realFolder(at);
+    if (realAt === null || isHomeOrRootFolder(realAt, home, { shape: false })) return null;
+    if (!isInsideFolder(realAt, toplevel)) return null;
+    const marker = await readProjectMarker(realAt);
+    if (marker !== null) return marker;
+    if (realAt === toplevel) return null;
+    const parent = dirname(at);
+    if (parent === at) return null;
+    at = parent;
+  }
+}
+
+/**
+ * Walk up from `start` outside any git work tree, returning the first folder
+ * containing `.plannotator-project` before reaching `home`, `/` or any `.git`
+ * root (never walking above a git root).
+ */
+async function findProjectMarkerOutsideRepo(start: string, home: string | null, options: { skipStart?: boolean } = {}): Promise<ProjectMarker | null> {
+  let at = options.skipStart ? dirname(start) : start;
+  if (options.skipStart && at === start) return null;
+  for (;;) {
+    const realAt = realFolder(at);
+    if (realAt === null || isHomeOrRootFolder(realAt, home, { shape: false })) return null;
+    // Never climb out of a `.git` metadata directory into its parent repository.
+    if (basename(realAt) === ".git") return null;
+    const marker = await readProjectMarker(realAt);
+    if (marker !== null) return marker;
+    if (existsSync(join(realAt, ".git"))) return null;
+    const parent = dirname(at);
+    if (parent === at) return null;
+    at = parent;
+  }
+}
 
 /**
  * Whether `candidate` is the main worktree of `commonDir`: git, asked there,
@@ -578,13 +713,18 @@ async function repositoryHeldBy(folder: string, { git, home }: Rule4): Promise<R
     if ((await checkoutOf(join(folder, name)))?.common !== lead[0]!.common) return null;
   }
   const checkout = lead.find((one) => one.main) ?? lead[0]!;
-  const resolved = await resolveWorkTree(checkout.path, git, home);
+  const resolved = await resolveWorkTree(checkout.path, null, git, home);
   if (resolved === null) return null;
   // The main checkout is a child of a checkouts folder, so it is the repository the folder holds.
   if (!resolved.settled) return checkout.main ? { root: checkout.path, worktree: folder, settled: true, fromDisk: true } : null;
   const confirmed = resolved.worktree !== null || (checkout.main && resolved.root === checkout.path);
   if (!confirmed || !inCheckouts(resolved.root, folder)) return null;
-  return { root: resolved.root, worktree: resolved.root === folder ? null : folder, settled: true };
+  return {
+    root: resolved.root,
+    ...(resolved.displayName ? { displayName: resolved.displayName } : {}),
+    worktree: resolved.root === folder ? null : folder,
+    settled: true,
+  };
 }
 
 /**
@@ -597,24 +737,41 @@ async function heldRepositoryOf(folder: string, rule4: Rule4): Promise<Resolved 
   if (holder === null) return null;
   const held = await repositoryHeldBy(holder, rule4);
   if (!held) return null;
-  return { root: held.root, worktree: held.root === folder ? null : folder, settled: held.settled, ...(held.fromDisk ? { fromDisk: true as const } : {}) };
+  return {
+    root: held.root,
+    ...(held.displayName ? { displayName: held.displayName } : {}),
+    worktree: held.root === folder ? null : folder,
+    settled: held.settled,
+    ...(held.fromDisk ? { fromDisk: true as const } : {}),
+  };
 }
 
-/** The project root of a folder (a realpath). Never throws. */
-async function resolveFolder(folder: string, rule4: Rule4): Promise<Resolved> {
-  const inWorkTree = await resolveWorkTree(folder, rule4.git, rule4.home);
+/** The project root of a folder (a realpath), with optional logical path for symlink fallback. Never throws. */
+async function resolveFolder(folder: string, logicalPath: string | null, rule4: Rule4): Promise<Resolved> {
+  const inWorkTree = await resolveWorkTree(folder, logicalPath, rule4.git, rule4.home);
   if (inWorkTree !== null) return inWorkTree;
+  const marker =
+    (await findProjectMarkerOutsideRepo(folder, rule4.home)) ??
+    (logicalPath !== null && logicalPath !== folder ? await findProjectMarkerOutsideRepo(logicalPath, rule4.home, { skipStart: true }) : null);
+  if (marker !== null) {
+    return {
+      root: marker.root,
+      ...(marker.displayName ? { displayName: marker.displayName } : {}),
+      worktree: null,
+      settled: true,
+    };
+  }
   // Not a work tree (or a repository git cannot open, or one at home or `/`): the folder is the project, unless it is (or is in) a folder that holds one repository's checkouts.
   return (await heldRepositoryOf(folder, rule4)) ?? { root: folder, worktree: null, settled: true };
 }
 
 /**
- * The project root of a folder in a git work tree (rules 3), or null when git says it is in none. A work
- * tree whose toplevel is the home folder (dotfiles) or `/` counts as none (rule 2): no project's repository,
- * so the folder stands alone as under a plain home, and rule 4 and the startup fold still run for it. Only
+ * The project root of a folder in a git work tree (rules 2 & 4), or null when git says it is in none. A work
+ * tree whose toplevel is the home folder (dotfiles) or `/` counts as none (rule 3): no project's repository,
+ * so the folder stands alone as under a plain home, and rule 5 and the startup fold still run for it. Only
  * the exact `home` and `/`, never the home shape: a real repository at `/home/<user>` stays one. Never throws.
  */
-async function resolveWorkTree(folder: string, git: InboxGitRunner, home: string | null): Promise<Resolved | null> {
+async function resolveWorkTree(folder: string, logicalPath: string | null, git: InboxGitRunner, home: string | null): Promise<Resolved | null> {
   const answer = await ask(git, ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"], folder);
   if (answer.kind === "unavailable") return { root: folder, worktree: null, settled: false };
   if (answer.kind === "refused") return null;
@@ -623,16 +780,101 @@ async function resolveWorkTree(folder: string, git: InboxGitRunner, home: string
   const gitDir = gitPath(answer.lines[1], folder);
   const commonDir = gitPath(answer.lines[2], folder);
   const linked = gitDir !== null && commonDir !== null && gitDir !== commonDir && dirname(gitDir) === join(commonDir, "worktrees");
-  if (!linked) return { root: toplevel, worktree: null, settled: true };
+
+  const marker =
+    (await findProjectMarkerInRepo(folder, toplevel)) ??
+    (logicalPath !== null && logicalPath !== folder ? await findLogicalProjectMarkerInRepo(logicalPath, toplevel, home) : null);
+
+  if (!linked) {
+    if (marker !== null) {
+      return {
+        root: marker.root,
+        ...(marker.displayName ? { displayName: marker.displayName } : {}),
+        worktree: null,
+        settled: true,
+      };
+    }
+    return { root: toplevel, worktree: null, settled: true };
+  }
+
   const main = await mainWorktreeOf(git, commonDir);
   // A linked worktree of a dotfiles home (or of a repository at `/`) keeps its own toplevel: home is no repository's project.
-  if (!main.root || main.root === toplevel || isHomeOrRootFolder(main.root, home, { shape: false })) return { root: toplevel, worktree: null, settled: main.settled };
+  if (!main.root || main.root === toplevel || isHomeOrRootFolder(main.root, home, { shape: false })) {
+    if (marker !== null) {
+      return {
+        root: marker.root,
+        ...(marker.displayName ? { displayName: marker.displayName } : {}),
+        worktree: null,
+        settled: main.settled,
+      };
+    }
+    return { root: toplevel, worktree: null, settled: main.settled };
+  }
+
+  if (marker !== null) {
+    const rel = relative(toplevel, marker.root);
+    if (rel === "") {
+      const mainMarker = await readProjectMarker(main.root);
+      const displayName = mainMarker?.displayName ?? marker.displayName;
+      return {
+        root: main.root,
+        ...(displayName ? { displayName } : {}),
+        worktree: toplevel,
+        linked: true,
+        settled: true,
+      };
+    }
+    const mainSub = realFolder(join(main.root, rel));
+    if (mainSub && isInsideFolder(mainSub, main.root)) {
+      const mainSubMarker = await readProjectMarker(mainSub);
+      if (mainSubMarker !== null) {
+        const displayName = mainSubMarker.displayName ?? marker.displayName;
+        return {
+          root: mainSub,
+          ...(displayName ? { displayName } : {}),
+          worktree: toplevel,
+          linked: true,
+          settled: true,
+        };
+      }
+    }
+    return {
+      root: marker.root,
+      ...(marker.displayName ? { displayName: marker.displayName } : {}),
+      worktree: null,
+      settled: true,
+    };
+  }
+
+  // No marker in the linked worktree itself: also honor an untracked marker on `main` (subfolder or root).
+  const relFolder = relative(toplevel, folder);
+  let probe = relFolder ? join(main.root, relFolder) : main.root;
+  let mainTarget = realFolder(probe);
+  while (!mainTarget && probe !== main.root) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+    mainTarget = realFolder(probe);
+  }
+  const mainMarker =
+    (mainTarget && isInsideFolder(mainTarget, main.root) ? await findProjectMarkerInRepo(mainTarget, main.root) : null) ??
+    (await readProjectMarker(main.root));
+  if (mainMarker !== null) {
+    return {
+      root: mainMarker.root,
+      ...(mainMarker.displayName ? { displayName: mainMarker.displayName } : {}),
+      worktree: toplevel,
+      linked: true,
+      settled: true,
+    };
+  }
+
   return { root: main.root, worktree: toplevel, linked: true, settled: true };
 }
 
 /**
  * Rule 4 alone, for the startup fold (inbox-checkout-folders.ts): the repository project root a plain folder's
- * checkouts make it, or null when the folder is in a work tree, holds no one repository's checkouts, or is that
+ * checkouts make it, or null when the folder is in a work tree, holds a `.plannotator-project` marker, holds no one repository's checkouts, or is that
  * root itself. `settled` false: a git did not answer, so nothing can be said this time.
  */
 export async function resolveCheckoutsFolder(path: string, options: { git?: InboxGitRunner; home?: string | null } = {}): Promise<{ root: string | null; settled: boolean }> {
@@ -645,8 +887,9 @@ export async function resolveCheckoutsFolder(path: string, options: { git?: Inbo
     return { root: null, settled: true };
   }
   const home = options.home === undefined ? inboxProjectRootHome() : options.home;
-  const inWorkTree = await resolveWorkTree(folder, git, home);
+  const inWorkTree = await resolveWorkTree(folder, null, git, home);
   if (inWorkTree !== null) return { root: null, settled: inWorkTree.settled };
+  if ((await findProjectMarkerOutsideRepo(folder, home)) !== null) return { root: null, settled: true };
   const held = await heldRepositoryOf(folder, { git, home });
   if (!held) return { root: null, settled: true };
   // A timed-out git (the answer read from disk) is never acted on: the next start asks again.
@@ -654,12 +897,25 @@ export async function resolveCheckoutsFolder(path: string, options: { git?: Inbo
   return { root: held.settled && held.root !== folder ? held.root : null, settled: held.settled };
 }
 
+function logicalPathOf(path: string): string | null {
+  const normalized = resolve(path);
+  return normalized === parse(normalized).root ? null : normalized;
+}
+
 function rootFor(folder: string, resolved: Resolved): InboxProjectRoot {
-  const { root, worktree, settled } = resolved;
+  const { root, displayName, worktree, settled } = resolved;
   // A checkout in a `worktrees` folder is named for its repository (`labelPath`, the rule the names follow): `appnotes`, not `main`.
   const named = labelPath(root);
   const by = named.checkout !== null ? named.parts.join("/") : root;
-  return { root, name: extractRepoName(by) ?? extractDirName(by) ?? "project", folder, worktree, ...(resolved.linked ? { linked: true as const } : {}), settled };
+  return {
+    root,
+    name: extractRepoName(by) ?? extractDirName(by) ?? "project",
+    ...(displayName ? { displayName } : {}),
+    folder,
+    worktree,
+    ...(resolved.linked ? { linked: true as const } : {}),
+    settled,
+  };
 }
 
 /**
@@ -669,7 +925,7 @@ function rootFor(folder: string, resolved: Resolved): InboxProjectRoot {
 export async function resolveInboxProjectRoot(path: string, options: { git?: InboxGitRunner; home?: string | null } = {}): Promise<InboxProjectRoot> {
   const home = options.home === undefined ? inboxProjectRootHome() : options.home;
   const folder = inboxProjectFolderOf(path, home);
-  return rootFor(folder, await resolveFolder(folder, { git: options.git ?? inboxGitRunner(), home }));
+  return rootFor(folder, await resolveFolder(folder, logicalPathOf(path), { git: options.git ?? inboxGitRunner(), home }));
 }
 
 export interface InboxProjectRoots {
@@ -715,38 +971,39 @@ export function createInboxProjectRoots(
   /** `resolveNamed`'s paths as written: the folder each names, or the error naming none gave. */
   const named = new Map<string, { at: number; folder: string } | { at: number; error: unknown }>();
 
-  const remember = (folder: string, value: InboxProjectRoot) => {
-    entries.delete(folder);
-    entries.set(folder, { value, at: now() });
+  const remember = (key: string, value: InboxProjectRoot) => {
+    entries.delete(key);
+    entries.set(key, { value, at: now() });
     while (entries.size > max) entries.delete(entries.keys().next().value!);
   };
 
-  const run = (folder: string): Promise<InboxProjectRoot> => {
-    const inFlight = pending.get(folder);
+  const run = (key: string, folder: string, logicalPath: string | null): Promise<InboxProjectRoot> => {
+    const inFlight = pending.get(key);
     if (inFlight) return inFlight;
-    const job = resolveFolder(folder, rule4)
+    const job = resolveFolder(folder, logicalPath, rule4)
       .then((resolved) => {
         const value = rootFor(folder, resolved);
         // Unsettled (git could not answer): used this once; a stale entry stays.
-        if (resolved.settled) remember(folder, value);
+        if (resolved.settled) remember(key, value);
         return value;
       })
-      .finally(() => pending.delete(folder));
-    pending.set(folder, job);
+      .finally(() => pending.delete(key));
+    pending.set(key, job);
     return job;
   };
 
-  const rootOfFolder = async (folder: string): Promise<InboxProjectRoot> => {
-    const entry = entries.get(folder);
-    if (!entry) return run(folder);
-    if (now() - entry.at >= ttlMs) void run(folder).catch(() => {});
+  const rootOfFolder = async (folder: string, logicalPath: string | null): Promise<InboxProjectRoot> => {
+    const key = logicalPath !== null && logicalPath !== folder ? `${folder}\0${logicalPath}` : folder;
+    const entry = entries.get(key);
+    if (!entry) return run(key, folder, logicalPath);
+    if (now() - entry.at >= ttlMs) void run(key, folder, logicalPath).catch(() => {});
     return entry.value;
   };
 
   return {
     home,
     async resolve(path) {
-      return rootOfFolder(folderOf(path, home));
+      return rootOfFolder(folderOf(path, home), logicalPathOf(path));
     },
     async resolveNamed(path) {
       const at = now();
@@ -762,7 +1019,7 @@ export function createInboxProjectRoots(
         while (named.size > max) named.delete(named.keys().next().value!);
       }
       if ("error" in kept) throw kept.error;
-      return rootOfFolder(kept.folder);
+      return rootOfFolder(kept.folder, logicalPathOf(path));
     },
   };
 }

@@ -273,7 +273,7 @@ import { computerName as thisComputerName } from "./computer-name";
 import { resolveBrowserIntent } from "@plannotator/shared/browser-intent";
 import { isRemoteSessionEnv } from "@plannotator/shared/remote-session";
 import { approveHeadNow, mergePull } from "@plannotator/shared/inbox-pull-merge";
-import { createInboxProjectRoots, folderHoldsOtherWork, guessableProjects, isHomeOrRootFolder, nearestProjectHolding, type InboxGitRunner } from "./inbox-project-root";
+import { createInboxProjectRoots, folderHoldsOtherWork, guessableProjects, hasInboxProjectMarker, isHomeOrRootFolder, nearestProjectHolding, type InboxGitRunner } from "./inbox-project-root";
 import { handleCustomThemesScript, handleFavicon } from "./shared-handlers";
 import { isRegisteredThemeId, pageWithCustomThemes } from "@plannotator/shared/theme-files";
 import { createInboxAttachmentRoutes } from "./inbox-attachments";
@@ -2093,7 +2093,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   const imageCapture = createInboxImageCapture(store);
   const projectLocks = new Map<string, Promise<InboxProject>>();
   const resolveProject = async (path: string): Promise<InboxProject> => {
-    const { root, name, folder, settled } = await projectRoots.resolve(path);
+    const { root, name, displayName, folder, settled } = await projectRoots.resolve(path);
     const existing = store.projectByRoot(root);
     if (existing) return existing;
     if (!settled) {
@@ -2115,7 +2115,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     // One creation per root even when two calls race through the await above.
     let pending = projectLocks.get(root);
     if (!pending) {
-      pending = Promise.resolve().then(() => store.ensureProject({ name, root }));
+      pending = Promise.resolve().then(() => store.ensureProject({ name, root, ...(displayName ? { display_name: displayName } : {}) }));
       projectLocks.set(root, pending);
       pending.finally(() => projectLocks.delete(root));
     }
@@ -7274,11 +7274,12 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       return combineSuggestions({
         projects: store.listProjects(),
         everyProject: store.allProjects(),
-        repoOf: (root) => repos.peek(root),
+        // A folder explicitly marked with `.plannotator-project` stays its own project rather than being suggested to merge back into its parent repository.
+        repoOf: (root) => (hasInboxProjectMarker(root) ? null : repos.peek(root)),
         threads: threadsOf,
         sameProject: (a, b) => store.sameProject(a, b),
-        // A folder above a repository (read from disk, no git): not a repository, the home folder or `/`.
-        plainFolder: (root) => !existsSync(join(root, ".git")) && !isHomeOrRootFolder(root, projectRoots.home),
+        // A folder above a repository (read from disk, no git): not a repository, not a marked project, not the home folder or `/`.
+        plainFolder: (root) => !existsSync(join(root, ".git")) && !hasInboxProjectMarker(root) && !isHomeOrRootFolder(root, projectRoots.home),
         holdsOtherWork: folderHoldsOtherWork,
         agentWork: agentWorkOf,
       });
